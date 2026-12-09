@@ -26,7 +26,7 @@ pluginManagement {
 
 // build.gradle.kts of the Paper module
 plugins {
-    id("pl.syntaxdevteam.permission-catalog") version "1.0.0"
+    id("pl.syntaxdevteam.permission-catalog") version "1.1.0"
 }
 
 permissionCatalog {
@@ -71,6 +71,7 @@ templates:                       # ready roles in the generator
     permissions: [punisherx.cmd.ban, punisherx.max.ban.7d]
 
 ignoreSourceNodes: []            # literals in the code that are not permissions ("ns.prefix.*" for prefixes)
+aliases: [grx.owner, grx.*]      # legacy descriptor nodes that only grant others; not in the catalog
 ```
 
 What fails the build:

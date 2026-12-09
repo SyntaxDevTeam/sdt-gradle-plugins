@@ -89,6 +89,15 @@ class CatalogBuilderTest {
     }
 
     @Test
+    fun `legacy aliases stay out of the catalog`() {
+        val withAlias = paper + "\n  old.owner: { children: { demo.cmd.ban: true } }\n  old.*: { children: { demo.*: true } }"
+        assertTrue(builder.build(listOf("p" to withAlias), metadata, emptyMap()).errors.any { "'old.owner' is outside the namespace" in it })
+        val result = builder.build(listOf("p" to withAlias), metadata + "\naliases: [old.owner, old.*, gone.node]", emptyMap())
+        assertEquals(listOf("Alias 'gone.node' is not declared in any plugin descriptor."), result.errors)
+        assertTrue("old.owner" !in nodes(result))
+    }
+
+    @Test
     fun `single descriptor entry point still works`() {
         assertEquals(emptyList(), builder.build(paper, metadata, emptyMap()).errors)
     }

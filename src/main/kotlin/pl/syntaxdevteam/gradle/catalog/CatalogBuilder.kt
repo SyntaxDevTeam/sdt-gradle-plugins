@@ -39,11 +39,15 @@ class CatalogBuilder(
         val metadata = load(metadataYaml, "metadata", errors)
         if (descriptors.isEmpty()) errors += "No plugin descriptor (plugin.yml / paper-plugin.yml) is configured."
 
-        val parsed = descriptors.map { (label, text) -> label to declaredIn(load(text, label, errors)) }
+        // Legacy aliases (e.g. grx.owner -> gdx.owner): declared only to grant other nodes, not part of the catalog.
+        val aliases = (metadata["aliases"] as? List<*>).orEmpty().map { it.toString() }.toSet()
+        val parsed = descriptors.map { (label, text) -> label to declaredIn(load(text, label, errors), aliases) }
+        val declaredAnywhere = parsed.flatMap { it.second.nodes.keys + it.second.wildcards + it.second.aliases }.toSet()
+        aliases.filter { it !in declaredAnywhere }.forEach { errors += "Alias '$it' is not declared in any plugin descriptor." }
         val declared = parsed.firstOrNull()?.second?.nodes ?: linkedMapOf()
         val declaredWildcards = parsed.flatMap { it.second.wildcards }.toSet()
         if (declared.isEmpty()) errors += "The plugin descriptor declares no permissions."
-        val (firstLabel, first) = parsed.firstOrNull() ?: ("" to Declared(linkedMapOf(), emptyList()))
+        val (firstLabel, first) = parsed.firstOrNull() ?: ("" to Declared(linkedMapOf(), emptyList(), emptyList()))
         parsed.drop(1).forEach { (label, other) ->
             (first.nodes.keys - other.nodes.keys).forEach { errors += "'$it' is declared in $firstLabel but not in $label." }
             (other.nodes.keys - first.nodes.keys).forEach { errors += "'$it' is declared in $label but not in $firstLabel." }
@@ -217,17 +221,22 @@ class CatalogBuilder(
         return Result(catalog, errors, permissions.size)
     }
 
-    private class Declared(val nodes: LinkedHashMap<String, Map<*, *>>, val wildcards: List<String>)
+    private class Declared(val nodes: LinkedHashMap<String, Map<*, *>>, val wildcards: List<String>, val aliases: List<String>)
 
     /** Permissions of one descriptor; `x.*` entries are wildcards, children of any entry count as declared too. */
-    private fun declaredIn(descriptor: Map<*, *>): Declared {
+    private fun declaredIn(descriptor: Map<*, *>, aliases: Set<String>): Declared {
         val nodes = linkedMapOf<String, Map<*, *>>()
         val wildcards = mutableListOf<String>()
+        val found = mutableListOf<String>()
         (descriptor["permissions"] as? Map<*, *>).orEmpty().forEach { (key, value) ->
             val node = key.toString()
-            if (node.endsWith(".*")) wildcards += node else nodes[node] = value as? Map<*, *> ?: emptyMap<Any, Any>()
+            when {
+                node in aliases -> found += node
+                node.endsWith(".*") -> wildcards += node
+                else -> nodes[node] = value as? Map<*, *> ?: emptyMap<Any, Any>()
+            }
         }
-        return Declared(nodes, wildcards)
+        return Declared(nodes, wildcards, found)
     }
 
     private fun load(text: String, label: String, errors: MutableList<String>): Map<*, *> = try {
