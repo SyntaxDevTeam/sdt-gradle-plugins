@@ -9,6 +9,10 @@ class CatalogBuilderTest {
         permissions:
           demo.cmd.ban: { default: op, description: Ban players }
           demo.cmd.check: { default: true, description: Check players }
+          demo.max.ban.1h: { default: op, description: Longest ban is 1h }
+          demo.max.ban.7d: { default: op, description: Longest ban is 7d }
+          demo.max.mute.1h: { default: op, description: Longest mute is 1h }
+          demo.max.mute.7d: { default: op, description: Longest mute is 7d }
           demo.*: { children: { demo.cmd.ban: true } }
     """.trimIndent()
     private val metadata = """
@@ -21,7 +25,6 @@ class CatalogBuilderTest {
           demo.max.<type>.<time>:
             category: punish
             pl: Maks. <type> na <time>
-            en: Longest <type> is <time>
             values: { type: [ban, mute], time: [1h, 7d] }
           demo.size.<n>: { category: punish, pl: Rozmiar }
         templates:
@@ -34,7 +37,7 @@ class CatalogBuilderTest {
     private fun nodes(result: CatalogBuilder.Result) = (result.catalog["permissions"] as List<Map<String, Any>>).map { it["node"] }
 
     @Test
-    fun `declared permissions and expanded patterns`() {
+    fun `declared permissions and pattern nodes from the descriptor`() {
         val result = builder.build(listOf("paper-plugin.yml" to paper), metadata, emptyMap())
         assertEquals(emptyList(), result.errors)
         assertEquals(listOf("demo.cmd.ban", "demo.cmd.check", "demo.max.ban.1h", "demo.max.ban.7d", "demo.max.mute.1h", "demo.max.mute.7d"), nodes(result))
@@ -81,7 +84,7 @@ class CatalogBuilderTest {
     @Test
     fun `pattern and template problems`() {
         val bad = metadata.replace("values: { type: [ban, mute], time: [1h, 7d] }", "values: { type: [ban], when: [x] }")
-            .replace("demo.max.ban.7d", "demo.max.kick.1h")
+            .replace("demo.max.ban.7d", "demo.max.kick.1h").replace("[ban, mute]", "[ban, kick]")
         val errors = builder.build(listOf("paper-plugin.yml" to paper), bad, emptyMap()).errors
         assertTrue(errors.any { "no values for <time>" in it }, errors.toString())
         assertTrue(errors.any { "unknown <when>" in it }, errors.toString())
@@ -89,8 +92,46 @@ class CatalogBuilderTest {
     }
 
     @Test
+    fun `every permission is described in every descriptor`() {
+        val spigot = paper.replace("demo.cmd.check: { default: true, description: Check players }", "demo.cmd.check: { default: true }")
+        val errors = builder.build(listOf("paper-plugin.yml" to paper, "plugin.yml" to spigot), metadata, emptyMap()).errors
+        assertEquals(listOf("'demo.cmd.check' has no description in plugin.yml (every permission is described in the descriptor)."), errors)
+    }
+
+    @Test
+    fun `pattern values must be declared`() {
+        val bad = metadata.replace("time: [1h, 7d]", "time: [1h, 7d, 30d]")
+        val errors = builder.build(listOf("paper-plugin.yml" to paper), bad, emptyMap()).errors
+        assertEquals(
+            listOf(
+                "Pattern 'demo.max.<type>.<time>' lists 'demo.max.ban.30d', which the plugin descriptor does not declare.",
+                "Pattern 'demo.max.<type>.<time>' lists 'demo.max.mute.30d', which the plugin descriptor does not declare.",
+            ),
+            errors,
+        )
+        val withoutValues = metadata.replace("            values: { type: [ban, mute], time: [1h, 7d] }\n", "")
+        assertEquals(emptyList(), builder.build(listOf("p" to paper), withoutValues, emptyMap()).errors)
+        val stray = paper.replace("demo.*:", "demo.other.x: { default: op, description: X }\n  demo.*:")
+        assertTrue(builder.build(listOf("p" to stray), metadata, emptyMap()).errors.single().contains("'demo.other.x' has no entry"))
+    }
+
+    @Test
+    fun `role bundles add the prefix and render roles yml`() {
+        val roles = CatalogBuilder("Demo", "demo", "1.0.0", "demo.role.")
+        val result = roles.build(listOf("p" to paper), metadata, emptyMap())
+        assertEquals(emptyList(), result.errors)
+        assertEquals("demo.role.", result.catalog["roleNodePrefix"])
+        assertEquals(listOf("schema", "plugin", "version", "namespace", "roleNodePrefix", "defaultsToken"), result.catalog.keys.take(6))
+        val yaml = roles.defaultRoles(result.templates)
+        assertTrue("# Each role becomes the permission demo.role.<name>" in yaml, yaml)
+        assertTrue(yaml.endsWith("roles:\n  helper:\n    permissions:\n      - \"demo.cmd.check\"\n  moderator:\n    include: [\"helper\"]\n    permissions:\n      - \"demo.cmd.ban\"\n      - \"demo.max.ban.7d\"\n"), yaml)
+        assertTrue("roleNodePrefix" !in builder.build(listOf("p" to paper), metadata, emptyMap()).catalog)
+        assertTrue(CatalogBuilder("Demo", "demo", "1", "other.role.").build(listOf("p" to paper), metadata, emptyMap()).errors.single().startsWith("roleNodePrefix"))
+    }
+
+    @Test
     fun `legacy aliases stay out of the catalog`() {
-        val withAlias = paper + "\n  old.owner: { children: { demo.cmd.ban: true } }\n  old.*: { children: { demo.*: true } }"
+        val withAlias = paper + "\n  old.owner: { description: Old, children: { demo.cmd.ban: true } }\n  old.*: { children: { demo.*: true } }"
         assertTrue(builder.build(listOf("p" to withAlias), metadata, emptyMap()).errors.any { "'old.owner' is outside the namespace" in it })
         val result = builder.build(listOf("p" to withAlias), metadata + "\naliases: [old.owner, old.*, gone.node]", emptyMap())
         assertEquals(listOf("Alias 'gone.node' is not declared in any plugin descriptor."), result.errors)

@@ -25,8 +25,8 @@ class PermissionCatalogPluginTest {
             """.trimIndent(),
         )
         resolve("src/main/resources").mkdirs()
-        resolve("src/main/resources/paper-plugin.yml").writeText("permissions:\n  demo.use: { default: true }\n")
-        resolve("src/main/resources/plugin.yml").writeText("permissions:\n  demo.use: { default: true }\n")
+        resolve("src/main/resources/paper-plugin.yml").writeText("permissions:\n  demo.use: { default: true, description: Use the demo }\n")
+        resolve("src/main/resources/plugin.yml").writeText("permissions:\n  demo.use: { default: true, description: Use the demo }\n")
         resolve("src/main/catalog").mkdirs()
         resolve("src/main/catalog/permission-catalog.yml").writeText(
             "categories:\n  - { id: main, name: { pl: Główne, en: Main } }\npermissions:\n  demo.use: { category: main, pl: Użycie }\n",
@@ -52,5 +52,18 @@ class PermissionCatalogPluginTest {
         dir.resolve("src/main/kotlin/B.kt").writeText("val b = \"demo.ghost\"\n")
         val result = run(dir, "check").buildAndFail()
         assertTrue("The code uses 'demo.ghost'" in result.output, result.output)
+    }
+
+    @Test
+    fun `role bundles put roles yml into the jar resources`() {
+        val dir = project()
+        dir.resolve("build.gradle.kts").writeText(
+            dir.resolve("build.gradle.kts").readText().replace("    base\n", "    java\n").replace("namespace.set(\"demo\")", "namespace.set(\"demo\")\n    roleBundles.set(true)"),
+        )
+        dir.resolve("src/main/catalog/permission-catalog.yml").appendText("templates:\n  - { name: player, permissions: [\"@defaults\"] }\n")
+        run(dir, "processResources").build()
+        val roles = dir.resolve("build/resources/main/roles.yml").readText()
+        assertTrue(roles.endsWith("roles:\n  player:\n    permissions:\n      - \"@defaults\"\n"), roles)
+        assertTrue("\"roleNodePrefix\": \"demo.role.\"" in dir.resolve("build/catalog/permissions.json").readText())
     }
 }

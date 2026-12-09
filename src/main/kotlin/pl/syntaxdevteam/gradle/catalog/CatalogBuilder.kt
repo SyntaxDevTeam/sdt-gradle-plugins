@@ -9,11 +9,18 @@ import org.yaml.snakeyaml.constructor.SafeConstructor
  * SyntaxDevTeam.pl (miniPORTAL docs/ROLE_GENERATOR.md, section 3.1).
  *
  * One source of permissions: the plugin descriptors (plugin.yml / paper-plugin.yml) declare
- * every permission with its `default` and English description. With both a Spigot and a Paper
+ * every permission with its `default` and `description` – also the ones a PermissionChecker
+ * describes in code and the concrete nodes of `patterns`. With both a Spigot and a Paper
  * descriptor, both must declare the same permissions with the same defaults. The catalog
  * metadata file only adds what a descriptor cannot hold: category, Polish description, renamed
- * nodes (`replaces`), `since`, the ready roles (templates) and `patterns` – permissions the code
- * builds at run time (e.g. `punisherx.max.<type>.<time>`), which no descriptor can list.
+ * nodes (`replaces`), `since`, the ready roles (templates) and `patterns` – families of nodes the
+ * code builds at run time (e.g. `punisherx.max.<type>.<time>`). A pattern covers those names in
+ * the code and gives its category and Polish text (with the placeholders filled in) to every
+ * declared node it matches, so such nodes need no own metadata entry.
+ *
+ * With [roleNodePrefix] (plugins using SyntaxCore role bundles) the catalog switches the role
+ * generator to roles mode: each role is one permission `<prefix><role>` the plugin registers from
+ * its roles.yml; [defaultRoles] renders the templates as that file.
  *
  * Every problem is collected, so one build lists all of them:
  * - descriptors that disagree, or a declared permission without category or Polish description;
@@ -26,8 +33,9 @@ class CatalogBuilder(
     private val pluginName: String,
     private val namespace: String,
     private val version: String,
+    private val roleNodePrefix: String? = null,
 ) {
-    data class Result(val catalog: Map<String, Any>, val errors: List<String>, val permissions: Int)
+    data class Result(val catalog: Map<String, Any>, val errors: List<String>, val permissions: Int, val templates: List<Map<String, Any>> = emptyList())
 
     /** Back-compatible entry point for a single descriptor. */
     fun build(descriptorYaml: String, metadataYaml: String, sources: Map<String, String>): Result =
@@ -48,6 +56,10 @@ class CatalogBuilder(
         val declaredWildcards = parsed.flatMap { it.second.wildcards }.toSet()
         if (declared.isEmpty()) errors += "The plugin descriptor declares no permissions."
         val (firstLabel, first) = parsed.firstOrNull() ?: ("" to Declared(linkedMapOf(), emptyList(), emptyList()))
+        parsed.forEach { (label, it) ->
+            it.nodes.filterValues { entry -> entry["description"]?.toString()?.trim().isNullOrEmpty() }.keys
+                .forEach { node -> errors += "'$node' has no description in $label (every permission is described in the descriptor)." }
+        }
         parsed.drop(1).forEach { (label, other) ->
             (first.nodes.keys - other.nodes.keys).forEach { errors += "'$it' is declared in $firstLabel but not in $label." }
             (other.nodes.keys - first.nodes.keys).forEach { errors += "'$it' is declared in $label but not in $firstLabel." }
@@ -69,6 +81,29 @@ class CatalogBuilder(
         val meta = (metadata["permissions"] as? Map<*, *>).orEmpty()
             .entries.associate { (key, value) -> key.toString() to (value as? Map<*, *> ?: emptyMap<Any, Any>()) }
 
+        val patterns = (metadata["patterns"] as? Map<*, *>).orEmpty().map { (key, value) ->
+            val pattern = key.toString()
+            val info = value as? Map<*, *> ?: emptyMap<Any, Any>()
+            val placeholders = PLACEHOLDER.findAll(pattern).map { it.groupValues[1] }.toList()
+            val prefix = pattern.substringBefore('<')
+            if (placeholders.isEmpty()) errors += "Pattern '$pattern' has no <placeholder>."
+            if (!prefix.startsWith("$namespace.")) errors += "Pattern '$pattern' is outside the namespace '$namespace'."
+            val category = info["category"]?.toString()
+            if (category == null || category !in categoryIds) errors += "Pattern '$pattern' has unknown category '$category'."
+            val pl = info["pl"]?.toString()?.trim().orEmpty()
+            if (pl.isEmpty()) errors += "Pattern '$pattern' has no Polish description (pl)."
+            var values = (info["values"] as? Map<*, *>)?.entries?.associate { (name, list) ->
+                name.toString() to (list as? List<*>).orEmpty().map { it.toString() }
+            }
+            if (values != null) {
+                placeholders.filter { values!![it].isNullOrEmpty() }.forEach { errors += "Pattern '$pattern' has no values for <$it>." }
+                values.keys.filter { it !in placeholders }.forEach { errors += "Pattern '$pattern' lists values for unknown <$it>." }
+                if (placeholders.any { values!![it].isNullOrEmpty() }) values = null
+            }
+            val regex = Regex(PLACEHOLDER.split(pattern).joinToString("([a-z0-9_-]+)") { Regex.escape(it) })
+            Pattern(pattern, prefix, placeholders, category ?: "", pl, values, regex)
+        }
+
         val permissions = mutableListOf<Map<String, Any>>()
         val replacedBy = linkedMapOf<String, String>()
         declared.forEach { (node, entry) ->
@@ -77,9 +112,13 @@ class CatalogBuilder(
                 return@forEach
             }
             if (!node.startsWith("$namespace.")) errors += "Permission '$node' is outside the namespace '$namespace'."
-            val info = meta[node]
+            val matched = patterns.firstNotNullOfOrNull { pattern -> pattern.regex.matchEntire(node)?.let { pattern to it } }
+            val info = meta[node] ?: matched?.let { (pattern, match) ->
+                val fill = pattern.placeholders.withIndex().associate { (i, name) -> name to match.groupValues[i + 1] }
+                mapOf("category" to pattern.category, "pl" to PLACEHOLDER.replace(pattern.pl) { fill[it.groupValues[1]] ?: it.value })
+            }
             if (info == null) {
-                errors += "Permission '$node' has no entry in the catalog metadata (category and pl description)."
+                errors += "Permission '$node' has no entry in the catalog metadata (category and pl description) and matches no pattern."
                 return@forEach
             }
             val category = info["category"]?.toString()
@@ -104,59 +143,28 @@ class CatalogBuilder(
                 "default" to default,
                 "description" to linkedMapOf("pl" to pl, "en" to en).filterValues { it.isNotEmpty() },
             ).apply {
+                if (matched != null) put("pattern", matched.first.pattern)
                 if (since != null) put("since", since)
                 if (replaces.isNotEmpty()) put("replaces", replaces)
             }
         }
         meta.keys.filter { it !in declared }.forEach { errors += "Catalog metadata names '$it', which the plugin descriptor does not declare." }
 
-        // Patterns: permissions built at run time. `values` turns them into concrete nodes the
-        // generator can offer; without values a pattern only documents what the code builds.
-        val patterns = (metadata["patterns"] as? Map<*, *>).orEmpty()
-        val patternPrefixes = mutableListOf<String>()
-        patterns.forEach { (key, value) ->
-            val pattern = key.toString()
-            val info = value as? Map<*, *> ?: emptyMap<Any, Any>()
-            val placeholders = PLACEHOLDER.findAll(pattern).map { it.groupValues[1] }.toList()
-            val prefix = pattern.substringBefore('<')
-            patternPrefixes += prefix
-            if (placeholders.isEmpty()) errors += "Pattern '$pattern' has no <placeholder>."
-            if (!prefix.startsWith("$namespace.")) errors += "Pattern '$pattern' is outside the namespace '$namespace'."
-            val category = info["category"]?.toString()
-            if (category == null || category !in categoryIds) errors += "Pattern '$pattern' has unknown category '$category'."
-            val pl = info["pl"]?.toString()?.trim().orEmpty()
-            if (pl.isEmpty()) errors += "Pattern '$pattern' has no Polish description (pl)."
-            val en = info["en"]?.toString()?.trim().orEmpty()
-            val default = catalogDefault(info["default"], pattern, errors)
-            val values = (info["values"] as? Map<*, *>)?.entries?.associate { (name, list) ->
-                name.toString() to (list as? List<*>).orEmpty().map { it.toString() }
-            }
-            if (values == null) return@forEach
-            placeholders.filter { it !in values || values[it].isNullOrEmpty() }.forEach { errors += "Pattern '$pattern' has no values for <$it>." }
-            values.keys.filter { it !in placeholders }.forEach { errors += "Pattern '$pattern' lists values for unknown <$it>." }
-            if (placeholders.any { values[it].isNullOrEmpty() }) return@forEach
+        // Patterns: families of declared nodes the code builds at run time. `values`, when given,
+        // must name nodes the descriptor declares.
+        for (pattern in patterns) {
+            val values = pattern.values ?: continue
             var combinations = listOf(emptyMap<String, String>())
-            placeholders.forEach { name -> combinations = combinations.flatMap { done -> values.getValue(name).map { done + (name to it) } } }
+            pattern.placeholders.forEach { name -> combinations = combinations.flatMap { done -> values.getValue(name).map { done + (name to it) } } }
             if (combinations.size > MAX_PATTERN_NODES) {
-                errors += "Pattern '$pattern' expands to ${combinations.size} permissions (at most $MAX_PATTERN_NODES)."
-                return@forEach
+                errors += "Pattern '${pattern.pattern}' expands to ${combinations.size} permissions (at most $MAX_PATTERN_NODES)."
+                continue
             }
-            combinations.forEach { combination ->
-                val fill = { text: String -> PLACEHOLDER.replace(text) { combination[it.groupValues[1]] ?: it.value } }
-                val node = fill(pattern)
-                when {
-                    !NODE.matches(node) -> errors += "Pattern '$pattern' gives the invalid node '$node'."
-                    node in declared || permissions.any { it["node"] == node } -> Unit // declared anyway: nothing to add
-                    else -> permissions += linkedMapOf<String, Any>(
-                        "node" to node,
-                        "category" to (category ?: ""),
-                        "default" to default,
-                        "description" to linkedMapOf("pl" to fill(pl), "en" to fill(en)).filterValues { it.isNotEmpty() },
-                        "pattern" to pattern,
-                    )
-                }
-            }
+            combinations.map { combination -> PLACEHOLDER.replace(pattern.pattern) { combination[it.groupValues[1]] ?: it.value } }
+                .filter { it !in declared }
+                .forEach { errors += "Pattern '${pattern.pattern}' lists '$it', which the plugin descriptor does not declare." }
         }
+        val patternPrefixes = patterns.map { it.prefix }
 
         // Nodes the code checks must exist on the server (declared) or be a known old name;
         // nodes the code builds at run time must be covered by a pattern.
@@ -213,13 +221,67 @@ class CatalogBuilder(
             "plugin" to pluginName,
             "version" to version,
             "namespace" to namespace,
+        ).apply {
+            if (roleNodePrefix != null) put("roleNodePrefix", roleNodePrefix)
+        } + linkedMapOf<String, Any>(
             "defaultsToken" to DEFAULTS,
             "categories" to categories.map { linkedMapOf("id" to it["id"].toString(), "name" to names(it["name"])) },
             "permissions" to permissions,
             "templates" to catalogTemplates,
         )
-        return Result(catalog, errors, permissions.size)
+        if (roleNodePrefix != null && !Regex("${Regex.escape(namespace)}\\.([a-z0-9_-]+\\.)+").matches(roleNodePrefix)) {
+            errors += "roleNodePrefix '$roleNodePrefix' must start with '$namespace.' and end with a dot."
+        }
+        return Result(catalog, errors, permissions.size, catalogTemplates)
     }
+
+    /**
+     * The templates as roles.yml, the file SyntaxCore role bundles read (the same format as
+     * FoundationX roles.yml and the role generator's download): copied to the plugin folder on
+     * the first start, then owned by the administrator.
+     */
+    fun defaultRoles(templates: List<Map<String, Any>>): String = buildString {
+        val prefix = roleNodePrefix ?: "$namespace.role."
+        listOf(
+            "$pluginName roles: bundles of permissions for the ranks of your server.",
+            "Each role becomes the permission $prefix<name>; give it to a group once, e.g.",
+            "  lp group moderator permission set ${prefix}moderator true",
+            "and the group gets everything the role lists. Edit this file (or build it with the role",
+            "generator on https://syntaxdevteam.pl), then reload the plugin.",
+            "",
+            "  include:      roles whose permissions this role gets as well",
+            "  permissions:  applied in order after the includes:",
+            "    \"$namespace.some.permission\"   grants a permission (permissions of other plugins work too)",
+            "    \"-$namespace.some.permission\"  takes it away (the role sets it to false)",
+            "    \"$namespace.admin.*\"           every $pluginName permission below that prefix",
+            "    \"$DEFAULTS\"                    every permission players have by default (kept up to date)",
+            "",
+            "Role names: a-z, 0-9, _ and -.",
+        ).forEach { append(if (it.isEmpty()) "#" else "# $it").append('\n') }
+        append("roles:\n")
+        for (template in templates) {
+            append("  ").append(template["name"]).append(":\n")
+            val include = (template["include"] as? List<*>).orEmpty()
+            if (include.isNotEmpty()) append("    include: ").append(include.joinToString(", ", "[", "]") { quote(it.toString()) }).append('\n')
+            val entries = (template["permissions"] as? List<*>).orEmpty()
+            if (entries.isEmpty()) append("    permissions: []\n") else {
+                append("    permissions:\n")
+                entries.forEach { append("      - ").append(quote(it.toString())).append('\n') }
+            }
+        }
+    }
+
+    private fun quote(text: String) = "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+    private class Pattern(
+        val pattern: String,
+        val prefix: String,
+        val placeholders: List<String>,
+        val category: String,
+        val pl: String,
+        val values: Map<String, List<String>>?,
+        val regex: Regex,
+    )
 
     private class Declared(val nodes: LinkedHashMap<String, Map<*, *>>, val wildcards: List<String>, val aliases: List<String>)
 
@@ -250,14 +312,6 @@ class CatalogBuilder(
         (value as? Map<*, *>).orEmpty().entries
             .filter { (key, text) -> key.toString().matches(Regex("[a-z]{2}")) && text != null }
             .associate { (key, text) -> key.toString() to text.toString() }
-
-    /** A pattern's default: catalog names (all, op, not_op, none) or Bukkit names; missing = op, as for any unregistered permission. */
-    private fun catalogDefault(value: Any?, pattern: String, errors: MutableList<String>): String =
-        when (value?.toString()?.trim()?.lowercase()) {
-            null -> "op"
-            "all", "op", "not_op", "none" -> value.toString().trim().lowercase()
-            else -> bukkitDefault(value, pattern, errors)
-        }
 
     /** Bukkit's PermissionDefault names (true, false, op, not op and their aliases); missing = op. */
     private fun bukkitDefault(value: Any?, node: String, errors: MutableList<String>): String {

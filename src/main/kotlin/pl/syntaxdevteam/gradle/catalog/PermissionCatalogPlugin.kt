@@ -30,10 +30,14 @@ import org.gradle.api.tasks.TaskAction
  *     descriptors.from("src/main/resources/paper-plugin.yml", "../punisherx-spigot/src/main/resources/plugin.yml")
  *     metadata.set(file("src/main/catalog/permission-catalog.yml"))
  *     sources.from("src/main/kotlin", "../punisherx-spigot/src/main/kotlin")
+ *     roleBundles.set(true) // SyntaxCore role bundles: punisherx.role.<role> from roles.yml
  * }
  * ```
  * Defaults: descriptors = src/main/resources/paper-plugin.yml or plugin.yml, metadata =
  * src/main/catalog/permission-catalog.yml, sources = src/main/kotlin and src/main/java.
+ * With `roleBundles`, the catalog carries `roleNodePrefix` (`<namespace>.role.`) and the templates
+ * become the default `roles.yml`, added to the JAR by processResources (other modules can add
+ * [GeneratePermissionCatalog.resources] too).
  * CI publishes the file: `POST /api/v2/builds/ci/<project>/permissions` (same token as the JAR).
  */
 class PermissionCatalogPlugin : Plugin<Project> {
@@ -42,6 +46,7 @@ class PermissionCatalogPlugin : Plugin<Project> {
         extension.pluginName.convention(project.name)
         extension.version.convention(project.provider { project.version.toString() })
         extension.output.convention(project.layout.buildDirectory.file("catalog/permissions.json"))
+        extension.roleBundles.convention(false)
         extension.metadata.convention(project.layout.projectDirectory.file("src/main/catalog/permission-catalog.yml"))
         val defaultDescriptors = project.provider {
             listOf("src/main/resources/paper-plugin.yml", "src/main/resources/plugin.yml").map { project.file(it) }.filter { it.isFile }
@@ -60,9 +65,19 @@ class PermissionCatalogPlugin : Plugin<Project> {
             metadata.set(extension.metadata)
             sources.from(project.provider { if (extension.sources.isEmpty) defaultSources.get() else extension.sources.files.toList() })
             output.set(extension.output)
+            roleNodePrefix.set(extension.roleBundles.zip(extension.namespace) { on, ns -> if (on) "$ns.role." else "" })
+            resources.set(project.layout.buildDirectory.dir("catalog/resources"))
             baseDirectory.set(project.rootProject.layout.projectDirectory)
         }
         project.plugins.withId("base") { project.tasks.named("check") { dependsOn(generate) } }
+        // roles.yml in the JAR, only for plugins with role bundles (the file is the default of the plugin folder).
+        project.plugins.withId("java") {
+            project.afterEvaluate {
+                if (extension.roleBundles.get()) {
+                    project.tasks.named("processResources", org.gradle.api.tasks.Copy::class.java) { from(generate.flatMap { it.resources }) }
+                }
+            }
+        }
     }
 }
 
@@ -75,6 +90,8 @@ abstract class PermissionCatalogExtension {
     abstract val metadata: RegularFileProperty
     abstract val sources: ConfigurableFileCollection
     abstract val output: RegularFileProperty
+    /** The plugin registers `<namespace>.role.<role>` from roles.yml (SyntaxCore role bundles). */
+    abstract val roleBundles: Property<Boolean>
 }
 
 @CacheableTask
@@ -86,6 +103,10 @@ abstract class GeneratePermissionCatalog : DefaultTask() {
     @get:InputFile @get:PathSensitive(PathSensitivity.RELATIVE) abstract val metadata: RegularFileProperty
     @get:InputFiles @get:PathSensitive(PathSensitivity.RELATIVE) abstract val sources: ConfigurableFileCollection
     @get:OutputFile abstract val output: RegularFileProperty
+    /** `<namespace>.role.` with role bundles, empty without. */
+    @get:Input abstract val roleNodePrefix: Property<String>
+    /** Resources for the JAR: roles.yml with role bundles (the templates), empty without. */
+    @get:org.gradle.api.tasks.OutputDirectory abstract val resources: DirectoryProperty
     /** Only for readable paths in messages. */
     @get:Internal abstract val baseDirectory: DirectoryProperty
 
@@ -94,7 +115,9 @@ abstract class GeneratePermissionCatalog : DefaultTask() {
         val root = baseDirectory.get().asFile.toPath()
         val texts = sources.asFileTree.matching { include("**/*.kt", "**/*.java") }.files.sorted()
             .associate { root.relativize(it.toPath()).toString() to it.readText() }
-        val result = CatalogBuilder(pluginName.get(), namespace.get(), pluginVersion.get())
+        val prefix = roleNodePrefix.get().ifEmpty { null }
+        val builder = CatalogBuilder(pluginName.get(), namespace.get(), pluginVersion.get(), prefix)
+        val result = builder
             .build(descriptors.files.map { root.relativize(it.toPath()).toString() to it.readText() }, metadata.get().asFile.readText(), texts)
         if (result.errors.isNotEmpty()) {
             throw GradleException(
@@ -106,6 +129,10 @@ abstract class GeneratePermissionCatalog : DefaultTask() {
         val file = output.get().asFile
         file.parentFile.mkdirs()
         file.writeText(Json.write(result.catalog) + "\n")
+        val resourceDir = resources.get().asFile
+        resourceDir.deleteRecursively()
+        resourceDir.mkdirs()
+        if (prefix != null) resourceDir.resolve("roles.yml").writeText(builder.defaultRoles(result.templates))
         logger.lifecycle("Permission catalog: ${result.permissions} permissions -> ${root.relativize(file.toPath())}")
     }
 }
